@@ -208,8 +208,9 @@ class WfdStreamSink(
         }
     }
 
-    /** Connects as WFD Sink RTSP client to phone's NATIVE_LISTEN port (7236 or 7246). */
-    fun connectToPhoneRtsp(phoneIp: String, forceReconnect: Boolean = false) {
+    /** Connects as WFD Sink RTSP client to phone's NATIVE_LISTEN port (7236, 7237, or 7246). */
+    fun connectToPhoneRtsp(phoneIp: String, forceReconnect: Boolean = false, portOverride: Int = rtspPort) {
+        val targetPort = if (portOverride > 0) portOverride else rtspPort
         if (!running.get()) start()
         if (forceReconnect) {
             resetSession()
@@ -229,16 +230,16 @@ class WfdStreamSink(
                 while (running.get() && attempts < 10) {
                     attempts++
                     try {
-                        onLog("WFD Sink[ch=$channelId] connecting RTSP -> $phoneIp:$rtspPort (try #$attempts)")
+                        onLog("WFD Sink[ch=$channelId] connecting RTSP -> $phoneIp:$targetPort (try #$attempts)")
                         val sock = Socket()
-                        sock.connect(InetSocketAddress(phoneIp, rtspPort), 3000)
+                        sock.connect(InetSocketAddress(phoneIp, targetPort), 3000)
                         sock.tcpNoDelay = true
                         rtspConnecting.set(false)
                         handleRtspClient(sock)
                         return@Thread
                     } catch (t: Throwable) {
                         if (attempts == 1 || attempts == 10) {
-                            onLog("WFD Sink[ch=$channelId] RTSP connect #$attempts: ${t.message}")
+                            onLog("WFD Sink[ch=$channelId] RTSP connect #$attempts ($phoneIp:$targetPort): ${t.message}")
                         }
                         try { Thread.sleep(600L) } catch (_: InterruptedException) { return@Thread }
                     }
@@ -246,7 +247,7 @@ class WfdStreamSink(
             } finally {
                 rtspConnecting.set(false)
             }
-        }, "WfdRtspClient-$channelId").start()
+        }, "WfdRtspClient-$channelId-$targetPort").start()
     }
 
     fun attachSurface(newSurface: Surface?, w: Int, h: Int) {
@@ -508,8 +509,8 @@ class WfdStreamSink(
                         body.contains("iccoa_support_fusion")
                     if (includeFusion || channelId == 1) {
                         val isClusterLowBw = channelId == 2 && lowBandwidthClusterProvider()
-                        val dispW = if (isClusterLowBw) 1280 else if (channelId == 1 || width >= 1600) 1920 else width.coerceAtLeast(1280)
-                        val dispH = if (isClusterLowBw) 480 else if (channelId == 1 || width >= 1600) 1080 else height.coerceAtLeast(480)
+                        val dispW = if (isClusterLowBw) 1280 else width.coerceIn(640, 2560)
+                        val dispH = if (isClusterLowBw) 480 else height.coerceIn(480, 1600)
                         // Cluster uses lightweight 1280x480 (~30% of 1080p pixels), so honor user's 60/30 FPS
                         // setting on ch=2 as well to keep high-speed 3D navigation smooth.
                         val dispFps = primaryFpsProvider().coerceIn(30, 60)
@@ -1214,8 +1215,8 @@ class WfdStreamSink(
 
     private fun initCodecLocked(targetSurface: Surface, w: Int, h: Int) {
         val isClusterLowBw = channelId == 2 && lowBandwidthClusterProvider()
-        val codecW = if (isClusterLowBw) 1280 else 1920
-        val codecH = if (isClusterLowBw) 480 else 1080
+        val codecW = if (isClusterLowBw) 1280 else w.coerceIn(640, 2560)
+        val codecH = if (isClusterLowBw) 480 else h.coerceIn(480, 1600)
         val maxInputSize = if (isClusterLowBw) 512 * 1024 else 2 * 1024 * 1024
         val targetFps = primaryFpsProvider().coerceIn(30, 60)
         // Avoid Short.MAX_VALUE (32767) which exhausts MSM8996 Venus VDEC concurrent budget and

@@ -718,7 +718,7 @@ class BleDiscoveryServer(
     private fun generatePin(): String = "%06d".format(random.nextInt(1_000_000))
 
     companion object {
-        private const val WATCHDOG_MS = 30_000L
+        private const val WATCHDOG_MS = 180_000L
         private const val SELF_STOP_ERROR_WINDOW_MS = 1_500L
         private const val DEFERRED_SERVER_INFO_TIMEOUT_MS = 4_500L
         val ADV_SERVICE_UUID: UUID = UUID.fromString("0000FCFB-0000-1000-8000-00805F9B34FB")

@@ -23,9 +23,9 @@ import java.util.concurrent.atomic.AtomicLong
 class IccoaSessionServer(
     private val carCertBytesProvider: () -> ByteArray,
     private val carConfigProvider: () -> IccoaProto.CarConfigSpec,
-    private val pinProvider: () -> String,
+    private val pinProvider: (peerIp: String) -> String,
     private val protocolCompat10Provider: () -> Boolean = { false },
-    private val hasPairedPhoneProvider: () -> Boolean = { true },
+    private val hasPairedPhoneProvider: (peerIp: String) -> Boolean = { true },
     private val authKeyPair: java.security.KeyPair = IccoaCrypto.generateEcKeyPair(),
     private val onLog: (String) -> Unit,
     private val onAuthenticated: (phoneIp: String) -> Unit,
@@ -43,6 +43,7 @@ class IccoaSessionServer(
     private val vendorProvider: () -> PhoneVendor = { PhoneVendor.GENERIC },
     private val externalActivityMsProvider: () -> Long = { 0L },
     private val dayOrNightModeProvider: () -> Int = { IccoaProto.DayOrNightMode.DAY },
+    private val authWorkModeOverrideProvider: () -> Int = { 0 },
     private val onEcdhSharedSecretVerified: (phoneId: String, sharedSecret: ByteArray) -> Unit = { _, _ -> },
     audioManager: AudioManager? = null,
 ) {
@@ -103,6 +104,8 @@ class IccoaSessionServer(
     @Volatile
     private var lastAuthResult: String = "none"
     @Volatile
+    private var forceNormalPairingOnNextQuickReconnect: Boolean = false
+    @Volatile
     private var lastControlPeerIp: String = ""
     @Volatile
     private var lastCertServedTo: String = ""
@@ -120,6 +123,17 @@ class IccoaSessionServer(
 
     fun feedExternalAudio(audioType: Int, audioBytes: ByteArray) {
         audioPlayer.feedExternalAudio(audioType, audioBytes)
+    }
+
+    /**
+     * Releases the Car-side CONTROL ServerSocket (57219) when USB AOA announces that the phone
+     * hosts 57219, so AOA's local proxy can bind 127.0.0.1:57219 without EADDRINUSE or loopback.
+     */
+    fun releaseControlServerForAoa() {
+        val srv = controlServer ?: return
+        controlServer = null
+        try { srv.close() } catch (_: Throwable) {}
+        onLog("Released Car CONTROL ServerSocket(57219) for USB AOA phone-hosted proxy")
     }
 
     fun stop() {
@@ -460,19 +474,23 @@ class IccoaSessionServer(
 
                         val nb = IccoaCrypto.randomBytes(32)
                         val isQuickReconnect = authReq.authPk.isEmpty()
-                        val hasPairedPhone = hasPairedPhoneProvider()
+                        val hasPairedPhone = hasPairedPhoneProvider(peerIp) && !forceNormalPairingOnNextQuickReconnect
                         val authResultCode = selectAuthResultCode(isQuickReconnect, hasPairedPhone)
-                        val pin = pinProvider()
+                        if (authResultCode == AUTH_RESULT_RESTART_NORMAL_PAIRING) {
+                            forceNormalPairingOnNextQuickReconnect = false
+                        }
+                        val pin = pinProvider(peerIp)
                         val pinSource = if (pin == "000000") "reconnect-zero-PIN" else "current-PIN"
                         lastAuthPeerIp = peerIp
                         lastAuthPin = pin
                         lastAuthResult = "request-received(quickReconnect=$isQuickReconnect,resultCode=$authResultCode)"
                         onLog("AUTH pairing params: pin=$pin source=$pinSource quickReconnect=$isQuickReconnect hasPairedPhone=$hasPairedPhone resultCode=$authResultCode authPkLen=${authReq.authPk.size} agreementPkLen=${authReq.agreementPk.size}")
-                        val myAuthPk = if (isQuickReconnect) ByteArray(0) else IccoaCrypto.encodeRawPublicKey(authKeyPair.public)
-                        val myAgPk = IccoaCrypto.encodeRawPublicKey(sessionAgreementKeyPair.public)
+                        val restartNormal = authResultCode == AUTH_RESULT_RESTART_NORMAL_PAIRING
+                        val myAuthPk = if (isQuickReconnect || restartNormal) ByteArray(0) else IccoaCrypto.encodeRawPublicKey(authKeyPair.public)
+                        val myAgPk = if (restartNormal) ByteArray(0) else IccoaCrypto.encodeRawPublicKey(sessionAgreementKeyPair.public)
                         val pinBytes = pin.toByteArray(Charsets.UTF_8)
 
-                        val myHmac = if (isQuickReconnect) {
+                        val myHmac = if (isQuickReconnect || restartNormal) {
                             ByteArray(0)
                         } else {
                             IccoaCrypto.pinBoundHmac(
@@ -481,22 +499,31 @@ class IccoaSessionServer(
                                 pinBytes = pinBytes,
                             )
                         }
-                        val mySig = IccoaCrypto.signEcdsa(
-                            authKeyPair.private,
-                            myAgPk + authReq.agreementPk + nb + authReq.randomNa,
-                        )
+                        val mySig = if (restartNormal) {
+                            ByteArray(0)
+                        } else {
+                            IccoaCrypto.signEcdsa(
+                                authKeyPair.private,
+                                myAgPk + authReq.agreementPk + nb + authReq.randomNa,
+                            )
+                        }
 
-                        if (authReq.agreementPk.size >= 64) {
+                        if (!restartNormal && authReq.agreementPk.size >= 64) {
                             val peerAgPk = IccoaCrypto.decodeRawPublicKey(authReq.agreementPk)
                             val shared = IccoaCrypto.ecdhSharedSecret(sessionAgreementKeyPair.private, peerAgPk)
                             pendingSharedSecret = shared
                             pendingSessionKey = IccoaCrypto.deriveSessionKey(shared, authReq.randomNa + nb)
                         }
 
-                        val compat10 = resolveSessionCompat1x(
-                            phoneWorkModes = authReq.workModes,
-                            protocolCompat10Override = protocolCompat10Provider(),
-                        )
+                        val isWiredAoa = peerIp == "127.0.0.1"
+                        val compat10 = if (isWiredAoa) {
+                            true
+                        } else {
+                            resolveSessionCompat1x(
+                                phoneWorkModes = authReq.workModes,
+                                protocolCompat10Override = protocolCompat10Provider(),
+                            )
+                        }
                         sessionCompat1x = compat10
                         val cfg = carConfigProvider()
                         val screenInfo = formatAuthScreenInfo(cfg)
@@ -508,6 +535,8 @@ class IccoaSessionServer(
                             phoneWorkModes = authReq.workModes,
                             carWorkModes = cfg.workModes,
                             protocolCompat10 = compat10,
+                            vendor = vendorProvider(),
+                            overrideWorkMode = authWorkModeOverrideProvider(),
                         )
                         val authDayNight = dayOrNightModeProvider().let {
                             if (it == IccoaProto.DayOrNightMode.NIGHT) IccoaProto.DayOrNightMode.NIGHT
@@ -519,7 +548,7 @@ class IccoaSessionServer(
                             authPkHmac = myHmac,
                             agreementPk = myAgPk,
                             agreementPkSig = mySig,
-                            randomNb = nb,
+                            randomNb = if (restartNormal) ByteArray(0) else nb,
                             resultCode = authResultCode,
                             workModes = authWorkModes,
                             dayOrNightMode = authDayNight,
@@ -582,7 +611,9 @@ class IccoaSessionServer(
                         // Match UCarAdapter.startUCarChannel order: open CONTROL/SENSOR/CERT/MEDIA before WFD/RTSP
                         connectControlAsClient(peerIp, myGen)
                         connectSensorAsClient(peerIp, myGen)
-                        connectCertAsClient(peerIp)
+                        if (peerIp != "127.0.0.1") {
+                            connectCertAsClient(peerIp)
+                        }
                         audioPlayer.connect(peerIp) { sessionKey }
                         onAuthenticated(peerIp)
                         break
@@ -593,6 +624,10 @@ class IccoaSessionServer(
                 }
             }
         } catch (t: Throwable) {
+            if (lastAuthResult.startsWith("request-received(quickReconnect=true,resultCode=0)")) {
+                forceNormalPairingOnNextQuickReconnect = true
+                onLog("AUTH quickReconnect timed out without confirm -> will request normal pairing (resultCode=1) next")
+            }
             if (lastAuthResult == "none") lastAuthResult = "socket-error(${t.javaClass.simpleName}: ${t.message})"
             onLog("AUTH socket closed: ${t.javaClass.simpleName}: ${t.message}")
         } finally {
@@ -1139,8 +1174,11 @@ class IccoaSessionServer(
             phoneWorkModes: Int,
             carWorkModes: Int,
             protocolCompat10: Boolean,
+            vendor: PhoneVendor = PhoneVendor.GENERIC,
+            overrideWorkMode: Int = 0,
         ): Int {
-            if (!protocolCompat10) return carWorkModes
+            if (overrideWorkMode > 0) return overrideWorkMode
+            if (!protocolCompat10 && vendor != PhoneVendor.OPPO) return carWorkModes
             val phoneBits = if (phoneWorkModes != 0) phoneWorkModes else IccoaProto.WorkModes.NORMAL_CAST
             val overlap = phoneBits and carWorkModes
             return when {
