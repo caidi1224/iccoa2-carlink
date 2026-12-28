@@ -1537,7 +1537,11 @@ class CarLinkManager(
             appendLog("AOA secondary RTP tunnel is not ready")
             return
         }
-        val port = if (wired) IccoaProto.Ports.RTSP_PRIMARY + 1 else IccoaProto.Ports.RTSP_SECONDARY_CLUSTER
+        val port = if (wired && currentPhoneVendor() == PhoneVendor.OPPO) {
+            IccoaProto.Ports.RTSP_PRIMARY + 1
+        } else {
+            IccoaProto.Ports.RTSP_SECONDARY_CLUSTER
+        }
         sessionServer.sendRequestNewClusterChannel(port)
     }
 

@@ -736,20 +736,16 @@ class IccoaSessionServer(
                         }
 
                         val isWiredAoa = peerIp == "127.0.0.1"
-                        val compat10 = if (isWiredAoa) {
-                            true
-                        } else {
-                            resolveSessionCompat1x(
-                                phoneWorkModes = authReq.workModes,
-                                protocolCompat10Override = protocolCompat10Provider(),
-                            )
-                        }
+                        val compat10 = resolveSessionCompat1x(
+                            phoneWorkModes = authReq.workModes,
+                            protocolCompat10Override = protocolCompat10Provider(),
+                        )
                         sessionCompat1x = compat10
                         val cfg = carConfigProvider()
                         val screenInfo = formatAuthScreenInfo(cfg)
                         val negotiatedVer = selectAuthProtocolVersion(
                             phoneVersion = authReq.version,
-                            protocolCompat10 = compat10,
+                            protocolCompat10 = compat10 || isWiredAoa,
                         )
                         val authWorkModes = selectAuthWorkMode(
                             phoneWorkModes = authReq.workModes,
