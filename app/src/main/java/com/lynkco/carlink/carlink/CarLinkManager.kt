@@ -213,6 +213,7 @@ class CarLinkManager(
         displayDpi = 160, // Lower DPI -> wider landscape map FOV on cluster; 240 when swapped to Center Jovi desktop
         displayDpiProvider = { if (vivoDualSwapActive) 240 else 160 },
         lowBandwidthClusterProvider = { !vivoDualSwapActive },
+        useTcpRtpProvider = { state.peerDeviceId == "127.0.0.1" && aoaTransport.isConnected },
         primaryFpsProvider = { prefs.fps },
         onLog = { appendLog(it) },
         onStreamState = { active ->
@@ -511,11 +512,11 @@ class CarLinkManager(
                         }
                     } else if (!secondaryChannelGranted && !secondaryChannelRequested) {
                         secondaryChannelRequested = true
-                        sessionServer.sendRequestNewClusterChannel(IccoaProto.Ports.RTSP_SECONDARY_CLUSTER)
+                        requestClusterChannel()
                     } else {
                         val phoneIp = state.peerDeviceId
                         if (phoneIp.isNotEmpty() && !clusterSink.isRtspConnected()) {
-                            clusterSink.connectToPhoneRtsp(phoneIp)
+                            clusterSink.connectToPhoneRtsp(phoneIp, portOverride = activeSecondaryPort)
                         }
                     }
                     clusterController?.setMode(ClusterMapMode.NAVI_CARD)
@@ -595,7 +596,7 @@ class CarLinkManager(
             appendLog("Phone opened SECRTSP:$secPort -> connecting cluster Sink ch=2 (will invoke MAP after M7 PLAY)")
             val phoneIp = state.peerDeviceId
             if (phoneIp.isNotEmpty()) {
-                clusterSink.connectToPhoneRtsp(phoneIp)
+                clusterSink.connectToPhoneRtsp(phoneIp, portOverride = activeSecondaryPort)
             }
         },
         onNavigationReceived = { navi ->
@@ -1077,11 +1078,11 @@ class CarLinkManager(
                         appendLog("CARLAUNCHER START -> ch=$secPort $launcherPkg (id=$launcherAppId) [scheme 2 switch]")
                         clusterSink.requestIdrFrame()
                     } else if (!secondaryChannelGranted) {
-                        sessionServer.sendRequestNewClusterChannel(IccoaProto.Ports.RTSP_SECONDARY_CLUSTER)
+                        requestClusterChannel()
                     } else {
                         val phoneIp = state.peerDeviceId
                         if (phoneIp.isNotEmpty()) {
-                            clusterSink.connectToPhoneRtsp(phoneIp)
+                            clusterSink.connectToPhoneRtsp(phoneIp, portOverride = activeSecondaryPort)
                         }
                     }
                 }
@@ -1486,6 +1487,17 @@ class CarLinkManager(
             val delayMs = maxOf(baseDelay, teardownRemainMs)
             mainHandler.postDelayed(startAction, delayMs)
         }
+    }
+
+    private fun requestClusterChannel() {
+        val wired = state.peerDeviceId == "127.0.0.1" && aoaTransport.isConnected
+        if (wired && !aoaTransport.announceSecondaryRtp()) {
+            secondaryChannelRequested = false
+            appendLog("AOA secondary RTP tunnel is not ready")
+            return
+        }
+        val port = if (wired) IccoaProto.Ports.RTSP_PRIMARY + 1 else IccoaProto.Ports.RTSP_SECONDARY_CLUSTER
+        sessionServer.sendRequestNewClusterChannel(port)
     }
 
     private fun launchCarLauncherOnSecondary(reason: String) {
@@ -1909,7 +1921,7 @@ class CarLinkManager(
             return
         }
         secondaryChannelGranted = false
-        sessionServer.sendRequestNewClusterChannel(IccoaProto.Ports.RTSP_SECONDARY_CLUSTER)
+        requestClusterChannel()
         mainHandler.postDelayed({
             if (sessionActive && !clusterSink.isRtspConnected()) {
                 appendLog("SECRTSP:7246 not connected within 5s -> switching cluster to NAVI_CARD dual-screen mode")

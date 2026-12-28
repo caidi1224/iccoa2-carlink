@@ -50,6 +50,7 @@ class IccoaAoaTransport(
     private val running = AtomicBoolean(false)
     private val connected = AtomicBoolean(false)
     private val networkReadyNotified = AtomicBoolean(false)
+    private val secondaryRtpAnnounced = AtomicBoolean(false)
     private val writeLock = Any()
     private val scanLock = Any()
     private val dynamicChannelSeq = AtomicInteger(16)
@@ -158,6 +159,19 @@ class IccoaAoaTransport(
             socketType = SOCKET_TYPE_SERVER,
             msgType = if (isUcarFramed) MSG_TYPE_UCAR else MSG_TYPE_RAW,
         )
+    }
+
+    fun announceSecondaryRtp(): Boolean {
+        if (!connected.get() || !networkReadyNotified.get()) return false
+        if (secondaryRtpAnnounced.get()) return true
+        val announced = sendCreateSocketMsg(
+            port = IccoaProto.Ports.RTP_SECONDARY_CLUSTER,
+            channelId = -1,
+            socketType = SOCKET_TYPE_SERVER,
+            msgType = MSG_TYPE_RAW,
+        )
+        secondaryRtpAnnounced.set(announced)
+        return announced
     }
 
     private fun startScanThread() {
@@ -520,7 +534,7 @@ class IccoaAoaTransport(
         }
     }
 
-    private fun sendCreateSocketMsg(port: Int, channelId: Int, socketType: Int, msgType: Int) {
+    private fun sendCreateSocketMsg(port: Int, channelId: Int, socketType: Int, msgType: Int): Boolean {
         val header = ByteArray(8)
         val body = ByteArray(10)
         writeIntBE(CONTROL_CHANNEL_ID, header, 0)
@@ -531,6 +545,7 @@ class IccoaAoaTransport(
         body[9] = (msgType and 0xFF).toByte()
         val ok = sendFrame(header, body, 10)
         onLog("AOA ctrl TX: port=$port ch=$channelId socketType=$socketType msgType=$msgType ok=$ok")
+        return ok
     }
 
     private fun sendFrame(header8: ByteArray, body: ByteArray, bodyWireLen: Int): Boolean {
@@ -598,6 +613,7 @@ class IccoaAoaTransport(
     private fun teardownSession(reason: String?) {
         val wasConnected = connected.getAndSet(false)
         networkReadyNotified.set(false)
+        secondaryRtpAnnounced.set(false)
         tunnelsByPort.values.forEach { it.close() }
         tunnelsByPort.clear()
         tunnelsByChannel.values.forEach { it.close() }
