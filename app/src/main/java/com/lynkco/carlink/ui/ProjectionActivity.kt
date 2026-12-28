@@ -469,6 +469,15 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
                 closeFloatingMenu()
             }
         }
+        val btnDestination = Button(this).apply {
+            text = "发送目的地"
+            stylePillButton(this)
+            layoutParams = btnParams
+            setOnClickListener {
+                closeFloatingMenu()
+                showDestinationDialog()
+            }
+        }
         val btnExit = Button(this).apply {
             text = "退出"
             stylePillButton(this)
@@ -491,6 +500,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         menuCard.addView(btnPhoneMirrorToggle)
         menuCard.addView(btnClusterToggle)
         menuCard.addView(btnTune)
+        menuCard.addView(btnDestination)
         menuCard.addView(btnExit)
         menuCard.addView(btnCloseMenu)
 
@@ -607,6 +617,46 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
         if (event.repeatCount == 0 && app.carLinkManager.handlePhoneKey(keyCode)) return true
         return super.onKeyDown(keyCode, event)
+    }
+
+    private fun showDestinationDialog() {
+        val margin = (24 * resources.displayMetrics.density).toInt()
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(margin, 0, margin, 0)
+        }
+        val name = android.widget.EditText(this).apply { hint = "目的地名称" }
+        val coordinates = android.widget.EditText(this).apply {
+            hint = "纬度, 经度"
+            setSingleLine(true)
+        }
+        fields.addView(name)
+        fields.addView(coordinates)
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("发送导航目的地")
+            .setView(fields)
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("发送", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val parts = coordinates.text.toString().trim().split(',', '，')
+                val latitude = parts.getOrNull(0)?.trim()?.toDoubleOrNull()
+                val longitude = parts.getOrNull(1)?.trim()?.toDoubleOrNull()
+                if (parts.size != 2 || latitude == null || longitude == null ||
+                    latitude !in -90.0..90.0 || longitude !in -180.0..180.0
+                ) {
+                    coordinates.error = "请输入有效的纬度和经度"
+                    return@setOnClickListener
+                }
+                if (app.carLinkManager.sendNavigationDestination(name.text.toString().trim(), "", latitude, longitude)) {
+                    dialog.dismiss()
+                } else {
+                    android.widget.Toast.makeText(this, "手机连接未就绪", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        dialog.show()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
