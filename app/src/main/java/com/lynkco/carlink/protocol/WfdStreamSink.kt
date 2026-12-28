@@ -40,6 +40,7 @@ class WfdStreamSink(
     private val onStreamState: (Boolean) -> Unit,
     private val onVideoSizeChanged: (Int, Int) -> Unit = { _, _ -> },
     private val onAudioFrame: (ByteArray) -> Unit = {},
+    private val onFirstFrameRendered: () -> Unit = {},
 ) {
     private data class QueuedVideoFrame(
         val data: ByteArray,
@@ -96,6 +97,8 @@ class WfdStreamSink(
     private var audioPid: Int = 0x1100
     private var audioPidLocked: Boolean = false
     private var audioStreamId: Int = 0
+    @Volatile
+    private var videoMimeType: String = MediaFormat.MIMETYPE_VIDEO_AVC
     @Volatile
     private var cachedSps: ByteArray? = null
     @Volatile
@@ -491,6 +494,10 @@ class WfdStreamSink(
                         val ceaMask = if (primaryFpsProvider() >= 60) "000001A0" else "000000A0"
                         append("wfd_video_formats: 07 00 02 04 $ceaMask 00000000 00000000 00 0000 0000 00 none none\r\n")
                     }
+                    if (body.contains("wfd2_video_formats")) {
+                        append(buildWfd2VideoFormatsLine(primaryFpsProvider(), isHevcHardwareSupported()))
+                        append("\r\n")
+                    }
                     if (body.contains("wfd_audio_codecs")) {
                         append("wfd_audio_codecs: LPCM 00000003 00\r\n")
                     }
@@ -764,6 +771,7 @@ class WfdStreamSink(
         val spsBytes: ByteArray? = null,
         val ppsBytes: ByteArray? = null,
         val firstStartCodeOffset: Int = -1,
+        val isHevc: Boolean = false,
     )
 
     private data class NalSpan(
@@ -772,7 +780,34 @@ class WfdStreamSink(
         var nalEnd: Int = -1,
     )
 
-    internal fun parseNalSummary(au: ByteArray): NalSummary {
+    internal fun parseNalSummary(au: ByteArray, assumeHevc: Boolean = (videoMimeType == MediaFormat.MIMETYPE_VIDEO_HEVC)): NalSummary {
+        val len = au.size
+        val startOffsets = ArrayList<Pair<Int, Int>>(8) // (scStart, headerIdx)
+        var i = 0
+        while (i < len - 3) {
+            val is3 = au[i] == 0x00.toByte() && au[i + 1] == 0x00.toByte() && au[i + 2] == 0x01.toByte()
+            val is4 = i < len - 4 && au[i] == 0x00.toByte() && au[i + 1] == 0x00.toByte() && au[i + 2] == 0x00.toByte() && au[i + 3] == 0x01.toByte()
+            if (is3 || is4) {
+                val scLen = if (is4) 4 else 3
+                val headerIdx = i + scLen
+                if (headerIdx < len) {
+                    startOffsets.add(i to headerIdx)
+                }
+                i += scLen
+            } else {
+                i++
+            }
+        }
+        val detectedHevc = detectHevcBitstream(au, startOffsets, assumeHevc)
+        val nals = ArrayList<NalSpan>(startOffsets.size)
+        for (idx in startOffsets.indices) {
+            val (scStart, headerIdx) = startOffsets[idx]
+            val b0 = au[headerIdx].toInt() and 0xFF
+            val nalType = if (detectedHevc) (b0 and 0x7E) ushr 1 else (b0 and 0x1F)
+            val nalEnd = if (idx + 1 < startOffsets.size) startOffsets[idx + 1].first else len
+            nals.add(NalSpan(scStart, nalType, nalEnd))
+        }
+
         var hasSps = false
         var hasPps = false
         var hasIdr = false
@@ -782,55 +817,61 @@ class WfdStreamSink(
         var spsPpsStart = -1
         var spsPpsEnd = -1
 
-        val nals = ArrayList<NalSpan>(8)
-        var i = 0
-        val len = au.size
-        while (i < len - 3) {
-            val is3 = au[i] == 0x00.toByte() && au[i + 1] == 0x00.toByte() && au[i + 2] == 0x01.toByte()
-            val is4 = i < len - 4 && au[i] == 0x00.toByte() && au[i + 1] == 0x00.toByte() && au[i + 2] == 0x00.toByte() && au[i + 3] == 0x01.toByte()
-            if (is3 || is4) {
-                val scLen = if (is4) 4 else 3
-                val headerIdx = i + scLen
-                if (headerIdx < len) {
-                    val nalType = au[headerIdx].toInt() and 0x1F
-                    if (nals.isNotEmpty()) {
-                        nals.last().nalEnd = i
-                    }
-                    nals.add(NalSpan(i, nalType))
-                }
-                i += scLen
-            } else {
-                i++
-            }
-        }
-        if (nals.isNotEmpty()) {
-            nals.last().nalEnd = len
-        }
-
         for (nal in nals) {
-            when (nal.nalType) {
-                7 -> {
-                    hasSps = true
-                    if (spsBytes == null && nal.nalEnd > nal.scStart) {
-                        spsBytes = au.copyOfRange(nal.scStart, nal.nalEnd)
+            if (detectedHevc) {
+                when (nal.nalType) {
+                    32 -> { // HEVC VPS
+                        if (spsPpsStart == -1) spsPpsStart = nal.scStart
                     }
-                    if (spsPpsStart == -1) spsPpsStart = nal.scStart
-                }
-                8 -> {
-                    hasPps = true
-                    if (ppsBytes == null && nal.nalEnd > nal.scStart) {
-                        ppsBytes = au.copyOfRange(nal.scStart, nal.nalEnd)
+                    33 -> { // HEVC SPS
+                        hasSps = true
+                        if (spsBytes == null && nal.nalEnd > nal.scStart) {
+                            spsBytes = au.copyOfRange(nal.scStart, nal.nalEnd)
+                        }
+                        if (spsPpsStart == -1) spsPpsStart = nal.scStart
                     }
-                    if (spsPpsStart == -1) spsPpsStart = nal.scStart
+                    34 -> { // HEVC PPS
+                        hasPps = true
+                        if (ppsBytes == null && nal.nalEnd > nal.scStart) {
+                            ppsBytes = au.copyOfRange(nal.scStart, nal.nalEnd)
+                        }
+                        if (spsPpsStart == -1) spsPpsStart = nal.scStart
+                    }
+                    19, 20, 21 -> { // HEVC IDR_W_RADL / IDR_N_LP / CRA_NUT
+                        hasIdr = true
+                        hasSlice = true
+                        if (spsPpsStart != -1 && spsPpsEnd == -1) spsPpsEnd = nal.scStart
+                    }
+                    in 0..9, in 16..18 -> {
+                        hasSlice = true
+                        if (spsPpsStart != -1 && spsPpsEnd == -1) spsPpsEnd = nal.scStart
+                    }
                 }
-                5 -> {
-                    hasIdr = true
-                    hasSlice = true
-                    if (spsPpsStart != -1 && spsPpsEnd == -1) spsPpsEnd = nal.scStart
-                }
-                1, 2, 3, 4 -> {
-                    hasSlice = true
-                    if (spsPpsStart != -1 && spsPpsEnd == -1) spsPpsEnd = nal.scStart
+            } else {
+                when (nal.nalType) {
+                    7 -> {
+                        hasSps = true
+                        if (spsBytes == null && nal.nalEnd > nal.scStart) {
+                            spsBytes = au.copyOfRange(nal.scStart, nal.nalEnd)
+                        }
+                        if (spsPpsStart == -1) spsPpsStart = nal.scStart
+                    }
+                    8 -> {
+                        hasPps = true
+                        if (ppsBytes == null && nal.nalEnd > nal.scStart) {
+                            ppsBytes = au.copyOfRange(nal.scStart, nal.nalEnd)
+                        }
+                        if (spsPpsStart == -1) spsPpsStart = nal.scStart
+                    }
+                    5 -> {
+                        hasIdr = true
+                        hasSlice = true
+                        if (spsPpsStart != -1 && spsPpsEnd == -1) spsPpsEnd = nal.scStart
+                    }
+                    1, 2, 3, 4 -> {
+                        hasSlice = true
+                        if (spsPpsStart != -1 && spsPpsEnd == -1) spsPpsEnd = nal.scStart
+                    }
                 }
             }
         }
@@ -841,7 +882,36 @@ class WfdStreamSink(
         } else null
 
         val firstScOffset = nals.firstOrNull()?.scStart ?: -1
-        return NalSummary(hasSps, hasPps, hasIdr, hasSlice, spsPps, spsBytes, ppsBytes, firstScOffset)
+        return NalSummary(hasSps, hasPps, hasIdr, hasSlice, spsPps, spsBytes, ppsBytes, firstScOffset, detectedHevc)
+    }
+
+    private fun detectHevcBitstream(
+        au: ByteArray,
+        startOffsets: List<Pair<Int, Int>>,
+        assumeHevc: Boolean,
+    ): Boolean {
+        var sawHevcVps = false
+        var sawHevcSps = false
+        var sawAvcSps = false
+        for ((_, headerIdx) in startOffsets) {
+            val b0 = au[headerIdx].toInt() and 0xFF
+            if ((b0 and 0x80) != 0) continue
+            val hevcType = (b0 and 0x7E) ushr 1
+            val avcType = b0 and 0x1F
+            if (hevcType == 32 && headerIdx + 1 < au.size && (au[headerIdx + 1].toInt() and 0x07) != 0) {
+                sawHevcVps = true
+            } else if (hevcType == 33 && headerIdx + 1 < au.size && (au[headerIdx + 1].toInt() and 0x07) != 0) {
+                sawHevcSps = true
+            }
+            if (avcType == 7) {
+                sawAvcSps = true
+            }
+        }
+        return when {
+            sawHevcVps && sawHevcSps -> true
+            sawAvcSps -> false
+            else -> assumeHevc
+        }
     }
 
     internal fun extractMpegTsVideo(data: ByteArray, offset: Int, length: Int) {
@@ -1092,6 +1162,25 @@ class WfdStreamSink(
             rawFrameBytes
         }
         val summary = if (scOff > 0) parseNalSummary(frameBytes) else rawSummary
+        val targetMime = if (summary.isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        if (targetMime != videoMimeType) {
+            onLog("WFD Sink[ch=$channelId] Bitstream codec switched $videoMimeType -> $targetMime, reconfiguring decoder")
+            videoMimeType = targetMime
+            cachedSps = null
+            cachedPps = null
+            cachedSpsPps = null
+            synchronized(codecLock) {
+                decodeQueue.clear()
+                releaseCodecLocked()
+                waitingForIdr = true
+                waitingForIdrSinceMs = System.currentTimeMillis()
+                pFramesSkippedWaitingForIdr = 0
+                val s = surface
+                if (s != null && s.isValid && running.get()) {
+                    initCodecLocked(s, width, height)
+                }
+            }
+        }
         if (summary.spsBytes != null) cachedSps = summary.spsBytes
         if (summary.ppsBytes != null) cachedPps = summary.ppsBytes
         if (summary.spsPpsBytes != null) cachedSpsPps = summary.spsPpsBytes
@@ -1193,6 +1282,7 @@ class WfdStreamSink(
     }
 
     private fun buildDecoderFormat(
+        mime: String,
         codecW: Int,
         codecH: Int,
         targetFps: Int,
@@ -1200,7 +1290,7 @@ class WfdStreamSink(
         operatingRate: Int,
         lowLatencyHints: Boolean,
     ): MediaFormat {
-        return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, codecW, codecH).apply {
+        return MediaFormat.createVideoFormat(mime, codecW, codecH).apply {
             setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
@@ -1208,12 +1298,18 @@ class WfdStreamSink(
                 setInteger(MediaFormat.KEY_OPERATING_RATE, operatingRate)
                 setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
             }
-            cachedSps?.let { setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
-            cachedPps?.let { setByteBuffer("csd-1", ByteBuffer.wrap(it)) }
+            if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC) {
+                cachedSpsPps?.let { setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
+            } else {
+                cachedSps?.let { setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
+                cachedPps?.let { setByteBuffer("csd-1", ByteBuffer.wrap(it)) }
+            }
         }
     }
 
     private fun initCodecLocked(targetSurface: Surface, w: Int, h: Int) {
+        val mime = videoMimeType
+        val isHevc = (mime == MediaFormat.MIMETYPE_VIDEO_HEVC)
         val isClusterLowBw = channelId == 2 && lowBandwidthClusterProvider()
         val codecW = if (isClusterLowBw) 1280 else w.coerceIn(640, 2560)
         val codecH = if (isClusterLowBw) 480 else h.coerceIn(480, 1600)
@@ -1222,19 +1318,20 @@ class WfdStreamSink(
         // Avoid Short.MAX_VALUE (32767) which exhausts MSM8996 Venus VDEC concurrent budget and
         // causes ch=2 to fail with 0xfffffff4 (ENOMEM) while ch=1 is active.
         val operatingRate = if (isClusterLowBw) targetFps else (targetFps * 2).coerceAtMost(120)
+        val swCodecName = if (isHevc) "OMX.google.hevc.decoder" else "OMX.google.h264.decoder"
         val attempts = listOf(
             Triple("hw-lowlat", null as String?, true),
             Triple("hw-std", null as String?, false),
-            Triple("sw-fallback", "OMX.google.h264.decoder", false),
+            Triple("sw-fallback", swCodecName, false),
         )
         for ((tier, codecName, useLowLatencyHints) in attempts) {
             var mc: MediaCodec? = null
             try {
-                val format = buildDecoderFormat(codecW, codecH, targetFps, maxInputSize, operatingRate, useLowLatencyHints)
+                val format = buildDecoderFormat(mime, codecW, codecH, targetFps, maxInputSize, operatingRate, useLowLatencyHints)
                 mc = if (codecName != null) {
                     MediaCodec.createByCodecName(codecName)
                 } else {
-                    MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    MediaCodec.createDecoderByType(mime)
                 }
                 mc.configure(format, targetSurface, null, 0)
                 mc.start()
@@ -1245,8 +1342,9 @@ class WfdStreamSink(
                 frameReleasePacer.reset()
                 keyframeRepairTracker.reset()
                 lastIdrFedMs = 0L
+                val codecLabel = if (isHevc) "H.265/HEVC" else "H.264"
                 onLog(
-                    "WFD Sink[ch=$channelId] MediaCodec H.264 ready (tier=$tier, ${codecW}x${codecH}, " +
+                    "WFD Sink[ch=$channelId] MediaCodec $codecLabel ready (tier=$tier, ${codecW}x${codecH}, " +
                         "fps=$targetFps, opRate=$operatingRate, lowLat=$useLowLatencyHints, csd=${cachedSps != null && cachedPps != null}, surface=$targetSurface)",
                 )
                 return
@@ -1334,6 +1432,7 @@ class WfdStreamSink(
 
     private fun onFrameReleasedForDisplay(info: MediaCodec.BufferInfo) {
         framesRendered++
+        if (framesRendered == 1L) onFirstFrameRendered()
         val repaired = keyframeRepairTracker.onFrameRendered(info.presentationTimeUs)
         if (repaired) {
             lastIdrFedMs = 0L
@@ -1455,6 +1554,30 @@ class WfdStreamSink(
         private const val IDR_REPAIR_STALL_MS = 1200L
         private const val STATIC_FRAME_FLUSH_IDLE_MS = 180L
         private const val MAX_AUDIO_PES_BYTES = 256 * 1024
+
+        /** Returns true when the device exposes a hardware-accelerated HEVC (H.265) decoder. */
+        fun isHevcHardwareSupported(): Boolean = try {
+            android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                if (info.isEncoder) return@any false
+                if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }) {
+                    return@any false
+                }
+                val name = info.name.lowercase()
+                !name.startsWith("omx.google.") && !name.startsWith("c2.android.")
+            }
+        } catch (_: Throwable) {
+            false
+        }
+
+        /**
+         * Builds the Wi-Fi Display R2 `wfd2_video_formats` line for RTSP M3 `GET_PARAMETER`.
+         * Advertises HEVC Main Profile (codec=01, profile=01, level=04) when hardware HEVC is available.
+         */
+        internal fun buildWfd2VideoFormatsLine(fps: Int, hevcSupported: Boolean): String {
+            if (!hevcSupported) return "wfd2_video_formats: none"
+            val ceaMask = if (fps >= 60) "000001A0" else "000000A0"
+            return "wfd2_video_formats: 07 00 01 01 04 $ceaMask 00000000 00000000 00 0000 0000 00 none none"
+        }
 
         /**
          * Timeout-safe RFC 4571 TCP-RTP frame reader (2-byte big-endian length prefix + payload).
