@@ -35,8 +35,8 @@ import java.util.concurrent.atomic.AtomicLong
 class IccoaAudioPlayer(
     private val audioManager: AudioManager? = null,
     private val vendorProvider: () -> PhoneVendor = { PhoneVendor.GENERIC },
-    private val onLog: (String) -> Unit,
     private val onAudioFocusChanged: ((audioType: Int, focusChange: Int) -> Unit)? = null,
+    private val onLog: (String) -> Unit,
 ) {
 
     companion object {
