@@ -974,6 +974,19 @@ class CarLinkManager(
         }
     }
 
+    fun sendVehicleBattery(percent: Int) {
+        if (sessionActive && percent in 0..100) sessionServer.sendSensorBattery(percent)
+    }
+
+    fun sendVehicleFuel(percent: Int) {
+        if (sessionActive && percent in 0..100) sessionServer.sendSensorOil(percent)
+    }
+
+    fun sendNavigationDestination(name: String, address: String, latitude: Double, longitude: Double): Boolean {
+        if (!sessionActive || latitude !in -90.0..90.0 || longitude !in -180.0..180.0) return false
+        return sessionServer.sendPoiAddress(name, address, latitude, longitude)
+    }
+
     fun ensureStarted() {
         if (started) return
         started = true

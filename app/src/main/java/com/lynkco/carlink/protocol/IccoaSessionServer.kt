@@ -47,6 +47,8 @@ class IccoaSessionServer(
     private val onEcdhSharedSecretVerified: (phoneId: String, sharedSecret: ByteArray) -> Unit = { _, _ -> },
     private val canRecordMicrophone: () -> Boolean = { false },
     private val onCallInfoReceived: (IccoaProto.CallInfoMsg) -> Unit = {},
+    private val onNotificationAdded: (IccoaProto.PhoneNotificationMsg) -> Unit = {},
+    private val onNotificationsDeleted: (List<Int>) -> Unit = {},
     audioManager: AudioManager? = null,
 ) {
     private val running = AtomicBoolean(false)
@@ -320,6 +322,44 @@ class IccoaSessionServer(
         sendSensorFrame(IccoaProto.SensorMethod.LIGHT_SENSOR_INFO, luxPayload, null)
     }
 
+    fun sendSensorBattery(
+        currentPower: Int,
+        maxPower: Int = 100,
+        isLowPower: Boolean = currentPower in 1..20,
+    ) {
+        val payload = IccoaProto.encodeSensorBattery(currentPower, maxPower, isLowPower)
+        sendSensorFrame(IccoaProto.SensorMethod.BATTERY, payload, null)
+    }
+
+    fun sendSensorOil(
+        currentFuel: Int,
+        maxFuel: Int = 100,
+        isLowFuel: Boolean = currentFuel in 1..15,
+    ) {
+        val payload = IccoaProto.encodeSensorOil(currentFuel, maxFuel, isLowFuel)
+        sendSensorFrame(IccoaProto.SensorMethod.OIL, payload, null)
+    }
+
+    fun sendSensorGyroScope(
+        x: Double,
+        y: Double,
+        z: Double,
+        timestampMs: Long = System.currentTimeMillis(),
+    ) {
+        val payload = IccoaProto.encodeSensorGyroScope(x, y, z, timestampMs)
+        sendSensorFrame(IccoaProto.SensorMethod.GYRO_SCOPE, payload, null)
+    }
+
+    fun sendSensorAcceleration(
+        x: Double,
+        y: Double,
+        z: Double,
+        timestampMs: Long = System.currentTimeMillis(),
+    ) {
+        val payload = IccoaProto.encodeSensorAcceleration(x, y, z, timestampMs)
+        sendSensorFrame(IccoaProto.SensorMethod.ACCELERATION, payload, null)
+    }
+
     private fun sendSensorFrame(methodIndex: Int, rawPayload: ByteArray, logLabel: String?) {
         val out = sensorOut ?: return
         val key = sessionKey
@@ -470,6 +510,77 @@ class IccoaSessionServer(
             payload = IccoaProto.encodeNotifyCallHungUp(),
         )
         sendControlFrame(frame, "NotifyCallHungUp")
+        return true
+    }
+
+    fun sendPoiAddress(
+        name: String,
+        address: String,
+        latitude: Double,
+        longitude: Double,
+        altitude: Double = 0.0,
+        coordType: Int = 1,
+    ): Boolean {
+        if (controlOut == null) return false
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.POI_ADDRESS,
+            messageType = MessageType.SEND,
+            payload = IccoaProto.encodePoiAddress(name, address, latitude, longitude, altitude, coordType),
+        )
+        sendControlFrame(frame, "POIAddress")
+        return true
+    }
+
+    fun sendClickNotification(id: Int, actionPendingIntentId: Int = 0): Boolean {
+        if (controlOut == null) return false
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.CLICK_NOTIFICATION,
+            messageType = MessageType.SEND,
+            payload = IccoaProto.encodeClickNotification(id, actionPendingIntentId),
+        )
+        sendControlFrame(frame, "ClickNotification(id=$id)")
+        return true
+    }
+
+    fun sendDeleteNotifications(ids: List<Int>): Boolean {
+        if (controlOut == null || ids.isEmpty()) return false
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.DELETE_NOTIFICATION,
+            messageType = MessageType.SEND,
+            payload = IccoaProto.encodeDeleteNotification(ids),
+        )
+        sendControlFrame(frame, "DeleteNotification(ids=${ids.joinToString(",")})")
+        return true
+    }
+
+    fun sendChangeAppRotation(
+        appId: Int,
+        packageName: String,
+        rotation: Int,
+        displayWidth: Int,
+        displayHeight: Int,
+        displayMode: Int = 0,
+    ): Boolean {
+        if (controlOut == null || (appId <= 0 && packageName.isBlank())) return false
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.INVOKE_APP,
+            messageType = MessageType.SEND_SYNC,
+            payload = IccoaProto.encodeInvokeApp(
+                appId = appId,
+                packageName = packageName,
+                invokeState = IccoaProto.AppInvokeCategory.UPDATE,
+                displayMode = displayMode,
+                displayWidth = displayWidth,
+                displayHeight = displayHeight,
+                rotation = rotation,
+                castChannelId = IccoaProto.Ports.RTSP_PRIMARY,
+            ),
+        )
+        sendControlFrame(frame, "ChangeAppRotation(id=$appId, rot=$rotation)")
         return true
     }
 
@@ -1141,6 +1252,12 @@ class IccoaSessionServer(
                 val ps = IccoaProto.decodeNotifyPhoneState(frame.payload)
                 onLog("PHONE_STATE RX: cs=${ps.callState} locked=${ps.isScreenLocked} voip=${ps.isWechatQqCall} vr=${ps.isVoiceAssistantActive} lowPwr=${ps.isLowPower} overheat=${ps.isOverheat}")
                 onPhoneStateReceived(ps)
+            }
+            IccoaProto.ControlMethod.ADD_NOTIFICATION -> {
+                onNotificationAdded(IccoaProto.decodeAddNotification(frame.payload))
+            }
+            IccoaProto.ControlMethod.DELETE_NOTIFICATION -> {
+                onNotificationsDeleted(IccoaProto.decodeDeleteNotification(frame.payload))
             }
             IccoaProto.ControlMethod.BLUETOOTH_MAC -> {
                 val bt = IccoaProto.decodeBluetoothMacInfo(frame.payload)

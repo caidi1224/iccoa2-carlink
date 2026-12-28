@@ -11,6 +11,9 @@ object IccoaProto {
 
     // ControlIndex field numbers (from ucar.proto)
     object ControlMethod {
+        const val DELETE_NOTIFICATION = 38
+        const val CLICK_NOTIFICATION = 37
+        const val ADD_NOTIFICATION = 36
         const val NOTIFY_CAR_VR_STATE = 40
         const val PICK_UP_CALL = 35
         const val CALL_INFO = 34
@@ -215,6 +218,16 @@ object IccoaProto {
         val sampleRate: Int = 16000,
         val channelMask: Int = 16, // AudioFormat.CHANNEL_IN_MONO
         val encodingFormat: Int = 2, // AudioFormat.ENCODING_PCM_16BIT
+    )
+
+    data class PhoneNotificationMsg(
+        val id: Int = 0,
+        val isOngoing: Boolean = false,
+        val title: String = "",
+        val text: String = "",
+        val contentIntentId: Int = 0,
+        val packageName: String = "",
+        val iconBytes: ByteArray? = null,
     )
 
     data class CarConfigSpec(
@@ -806,5 +819,145 @@ object IccoaProto {
         ProtoWire.Writer().apply {
             writeVarintField(1, timestampMs)
         }.toByteArray()
+
+    /** SensorIndex.BATTERY (8): max_power (1), current_power (2), is_low_power (3). */
+    fun encodeSensorBattery(
+        currentPower: Int,
+        maxPower: Int = 100,
+        isLowPower: Boolean = currentPower in 1..20,
+    ): ByteArray = ProtoWire.Writer().apply {
+        writeInt32Force(1, maxPower.coerceAtLeast(1))
+        writeInt32Force(2, currentPower.coerceIn(0, maxPower.coerceAtLeast(1)))
+        writeBoolForce(3, isLowPower)
+    }.toByteArray()
+
+    /** SensorIndex.OIL (5): max_fuel (1), current_fuel (2), is_low_fuel (3). */
+    fun encodeSensorOil(
+        currentFuel: Int,
+        maxFuel: Int = 100,
+        isLowFuel: Boolean = currentFuel in 1..15,
+    ): ByteArray = ProtoWire.Writer().apply {
+        writeInt32Force(1, maxFuel.coerceAtLeast(1))
+        writeInt32Force(2, currentFuel.coerceIn(0, maxFuel.coerceAtLeast(1)))
+        writeBoolForce(3, isLowFuel)
+    }.toByteArray()
+
+    /** SensorIndex.GYRO_SCOPE (3): gyro_type (1), legyro_x (2), legyro_y (3), legyro_z (4), timestamp (5). */
+    fun encodeSensorGyroScope(
+        x: Double,
+        y: Double,
+        z: Double,
+        timestampMs: Long = System.currentTimeMillis(),
+        gyroType: Int = 0,
+    ): ByteArray = ProtoWire.Writer().apply {
+        writeInt32Force(1, gyroType)
+        writeDoubleForce(2, x)
+        writeDoubleForce(3, y)
+        writeDoubleForce(4, z)
+        writeVarintField(5, timestampMs)
+    }.toByteArray()
+
+    /** SensorIndex.ACCELERATION (4): acc_x (1), acc_y (2), acc_z (3), timestamp (4). */
+    fun encodeSensorAcceleration(
+        x: Double,
+        y: Double,
+        z: Double,
+        timestampMs: Long = System.currentTimeMillis(),
+    ): ByteArray = ProtoWire.Writer().apply {
+        writeDoubleForce(1, x)
+        writeDoubleForce(2, y)
+        writeDoubleForce(3, z)
+        writeVarintField(4, timestampMs)
+    }.toByteArray()
+
+    /** ControlMethod.POI_ADDRESS (33): address (1), name (2), poiInfo (3 -> type, lat, lng, alt). */
+    fun encodePoiAddress(
+        name: String,
+        address: String,
+        latitude: Double,
+        longitude: Double,
+        altitude: Double = 0.0,
+        coordType: Int = 1, // GCJ-02
+    ): ByteArray {
+        val detail = ProtoWire.Writer().apply {
+            writeInt32Force(1, coordType)
+            writeDoubleForce(2, latitude)
+            writeDoubleForce(3, longitude)
+            if (altitude != 0.0) writeDoubleForce(4, altitude)
+        }.toByteArray()
+        return ProtoWire.Writer().apply {
+            if (address.isNotEmpty()) writeString(1, address)
+            if (name.isNotEmpty()) writeString(2, name)
+            writeMessage(3, detail)
+        }.toByteArray()
+    }
+
+    fun decodeAddNotification(bytes: ByteArray): PhoneNotificationMsg {
+        var id = 0
+        var ongoing = false
+        var title = ""
+        var text = ""
+        var intentId = 0
+        var pkg = ""
+        var icon: ByteArray? = null
+        for (f in ProtoWire.readFields(bytes)) {
+            when (f.number) {
+                1 -> id = f.varint.toInt()
+                2 -> ongoing = f.varint != 0L
+                3 -> title = f.bytes.toString(Charsets.UTF_8)
+                4 -> text = f.bytes.toString(Charsets.UTF_8)
+                5 -> intentId = f.varint.toInt()
+                6 -> if (f.bytes.isNotEmpty()) icon = f.bytes
+                7 -> pkg = f.bytes.toString(Charsets.UTF_8)
+            }
+        }
+        return PhoneNotificationMsg(
+            id = id,
+            isOngoing = ongoing,
+            title = title,
+            text = text,
+            contentIntentId = intentId,
+            packageName = pkg,
+            iconBytes = icon,
+        )
+    }
+
+    fun encodeClickNotification(id: Int, actionPendingIntentId: Int = 0): ByteArray =
+        ProtoWire.Writer().apply {
+            writeInt32Force(1, id)
+            if (actionPendingIntentId != 0) writeInt32(2, actionPendingIntentId)
+        }.toByteArray()
+
+    fun encodeDeleteNotification(ids: List<Int>): ByteArray =
+        ProtoWire.Writer().apply {
+            writeInt32Force(1, ids.size)
+            for (id in ids) writeInt32Force(2, id)
+        }.toByteArray()
+
+    fun decodeDeleteNotification(bytes: ByteArray): List<Int> {
+        val ids = ArrayList<Int>()
+        for (f in ProtoWire.readFields(bytes)) {
+            if (f.number == 2) {
+                if (f.wireType == ProtoWire.WIRE_VARINT) {
+                    ids += f.varint.toInt()
+                } else if (f.wireType == ProtoWire.WIRE_LEN) {
+                    var pos = 0
+                    val raw = f.bytes
+                    while (pos < raw.size) {
+                        var res = 0
+                        var shift = 0
+                        while (pos < raw.size && shift < 32) {
+                            val b = raw[pos++].toInt()
+                            res = res or ((b and 0x7F) shl shift)
+                            if ((b and 0x80) == 0) break
+                            shift += 7
+                        }
+                        ids += res
+                    }
+                }
+            }
+        }
+        return ids
+    }
 
 }
