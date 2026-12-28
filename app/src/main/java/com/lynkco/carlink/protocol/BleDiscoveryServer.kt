@@ -40,6 +40,7 @@ class BleDiscoveryServer(
     private val onPhoneBleConnected: (String, BleClientInfo) -> Boolean,
     private val wifiInfoProvider: (BleClientInfo) -> JSONObject,
     private val carNameProvider: () -> String = { "Lynk&Co 820A" },
+    private val parallelCarWithProvider: () -> Boolean = { false },
     private val protocolCompat10Provider: () -> Boolean = { false },
     private val onWatchdogRefresh: () -> Unit = {},
     private val bleLinkKeyProvider: (phoneId: String) -> ByteArray? = { null },
@@ -343,6 +344,12 @@ class BleDiscoveryServer(
         }
     }
 
+    private val carWithAdvertiseCallback = object : AdvertiseCallback() {
+        override fun onStartFailure(errorCode: Int) {
+            onLog("Parallel CarWith advertisement failed: $errorCode")
+        }
+    }
+
     @SuppressLint("MissingPermission")
     private fun startAdvertiseInternal() {
         val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -365,6 +372,14 @@ class BleDiscoveryServer(
             return
         }
         advertiser = adv
+        startAdvertisement(adv, carWith = false, callback = advertiseCallback)
+        if (parallelCarWithProvider() && !protocolCompat10Provider()) {
+            startAdvertisement(adv, carWith = true, callback = carWithAdvertiseCallback)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAdvertisement(adv: BluetoothLeAdvertiser, carWith: Boolean, callback: AdvertiseCallback) {
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
@@ -375,8 +390,12 @@ class BleDiscoveryServer(
         // - Default (compat=false): ver=2.0 [0x02,0x00] (vivo ICCOA 2.0/3.0 dual-stream, untouched)
         // - Xiaomi/OPPO compat (compat=true): ver=1.5 [0x01,0x05] (ICCOA 1.5 with SoftAP support)
         val compat15 = protocolCompat10Provider()
-        val verMajor: Byte = if (compat15) 0x01 else 0x02
-        val verMinor: Byte = if (compat15) 0x05 else 0x00
+        val verMajor: Byte = if (compat15 || carWith) 0x01 else 0x02
+        val verMinor: Byte = when {
+            carWith -> 0x06
+            compat15 -> 0x05
+            else -> 0x00
+        }
         val macBytes = readRealBtMacBytes()
         val servicePayload = byteArrayOf(
             verMajor, verMinor,                 // 2.0 (vivo dual-stream default) or 1.5 (Xiaomi/OPPO compat)
@@ -386,21 +405,27 @@ class BleDiscoveryServer(
             0x00, 0x00,                         // vendorData (2B)
             (-75).toByte(),                     // rssiThreshold (1B)
         )
-        onLog("BLE Advertise ver=${if (compat15) "1.5" else "2.0"} carId=${macBytes.joinToString(":") { "%02X".format(it) }}")
+        onLog("BLE Advertise ver=${if (carWith) "1.6" else if (compat15) "1.5" else "2.0"} carId=${macBytes.joinToString(":") { "%02X".format(it) }}")
         val data = AdvertiseData.Builder()
             .addServiceUuid(ParcelUuid(ADV_SERVICE_UUID))
             .addServiceData(ParcelUuid(ADV_CAR_INFO_1_UUID), servicePayload)
             .build()
 
         // 00000002 ScanResponse: 16B for vivo 2.0 (untouched), 17B (16B + 0x00) for ICCOA 1.5 compat
-        val nameRaw = carNameProvider().toByteArray(Charsets.UTF_8)
-        val scanNameBytes = ByteArray(if (compat15) 17 else 16)
-        System.arraycopy(nameRaw, 0, scanNameBytes, 0, minOf(nameRaw.size, 16))
+        val carName = carNameProvider()
+        val scanNameBytes = if (carWith) {
+            val name = carName.toByteArray(Charsets.UTF_8)
+            var end = minOf(name.size, 16)
+            while (end < name.size && end > 0 && (name[end].toInt() and 0xC0) == 0x80) end--
+            name.copyOfRange(0, end).copyOf(16)
+        } else {
+            carName.toByteArray(Charsets.UTF_8).copyOf(16).copyOf(if (compat15) 17 else 16)
+        }
         val scanResponse = AdvertiseData.Builder()
             .addServiceData(ParcelUuid(ADV_CAR_INFO_2_UUID), scanNameBytes)
             .build()
         try {
-            adv.startAdvertising(settings, data, scanResponse, advertiseCallback)
+            adv.startAdvertising(settings, data, scanResponse, callback)
         } catch (t: Throwable) {
             onLog("startAdvertising exception: ${t.message}")
         }
@@ -413,6 +438,11 @@ class BleDiscoveryServer(
             advertiser?.stopAdvertising(advertiseCallback)
         } catch (t: Throwable) {
             onLog("BLE stopAdvertising exception: ${t.message}")
+        }
+        try {
+            advertiser?.stopAdvertising(carWithAdvertiseCallback)
+        } catch (error: RuntimeException) {
+            onLog("BLE stop CarWith advertisement failed: ${error.message}")
         }
         isAdvertising = false
     }

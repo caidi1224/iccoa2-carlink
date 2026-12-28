@@ -321,6 +321,7 @@ class CarLinkManager(
         // - Xiaomi CarWith 4.0.25+ discovers ver=2.0 and uses ble-wrap-v1 GATT encryption (handled by
         //   BleBootstrapCrypto), then auto-negotiates 1.x single-stream in AUTH_REQUEST (no 0x800).
         // - Legacy 1.x-only phones can toggle protocolCompat10=true in Settings to advertise ver=1.5.
+        parallelCarWithProvider = { prefs.parallelCarWith },
         protocolCompat10Provider = { prefs.protocolCompat10 },
         bleLinkKeyProvider = { phoneId -> loadBleLinkKey(phoneId) },
         onWatchdogRefresh = {
@@ -1040,6 +1041,12 @@ class CarLinkManager(
         emptyMedia.stopSilentHold()
         wifi24g.release()
         appendLog("CarLinkManager stopped")
+    }
+
+    fun setParallelCarWith(enabled: Boolean) {
+        if (prefs.parallelCarWith == enabled) return
+        prefs.parallelCarWith = enabled
+        if (started && !sessionActive) bleServer.restartAdvertise(regeneratePin = false)
     }
 
     fun setProtocolCompat10(enabled: Boolean) {

@@ -83,6 +83,7 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
     private lateinit var rgVivoDesktopMode: RadioGroup
     private lateinit var swImmersiveFullscreen: Switch
     private lateinit var swCompat10: Switch
+    private lateinit var swParallelCarWith: Switch
     private lateinit var swAutoStartOnBoot: Switch
 
     // Settings Tab 1: Cluster
@@ -404,6 +405,7 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
         rgVivoDesktopMode = findViewById(R.id.rgVivoDesktopMode)
         swImmersiveFullscreen = findViewById(R.id.swImmersiveFullscreen)
         swCompat10 = findViewById(R.id.swCompat10)
+        swParallelCarWith = findViewById(R.id.swParallelCarWith)
         swAutoStartOnBoot = findViewById(R.id.swAutoStartOnBoot)
 
         tvClusterDisplay = findViewById(R.id.tvClusterDisplay)
@@ -472,6 +474,7 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
         swAutoMapCluster.isChecked = p.autoRouteMapToCluster
         swAmapCompat.isChecked = p.sendAmapFirstFrameCompat
         swCompat10.isChecked = p.protocolCompat10
+        swParallelCarWith.isChecked = p.parallelCarWith
         swAutoStartOnBoot.isChecked = p.autoStartOnBoot
 
         syncClusterSlidersWithPrefs()
@@ -627,6 +630,9 @@ class MainActivity : AppCompatActivity(), CarLinkManager.Listener {
             app.prefs.sendAmapFirstFrameCompat = isChecked
         }
 
+        swParallelCarWith.setOnCheckedChangeListener { _, enabled ->
+            app.carLinkManager.setParallelCarWith(enabled)
+        }
         swCompat10.setOnCheckedChangeListener { _, isChecked ->
             app.carLinkManager.setProtocolCompat10(isChecked)
         }

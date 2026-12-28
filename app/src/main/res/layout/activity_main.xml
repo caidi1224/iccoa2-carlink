@@ -903,6 +903,16 @@
                                 android:text="小米 / OPPO 兼容模式（1.5 广播，默认关闭走 vivo 2.0 双流）"
                                 android:textColor="@color/oem_text_main"
                                 android:textSize="@dimen/ui_body_text" />
+
+                            <Switch
+                                android:id="@+id/swParallelCarWith"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:paddingTop="6dp"
+                                android:paddingBottom="6dp"
+                                android:text="并行发现小米 CarWith（试验）"
+                                android:textColor="@color/oem_text_main"
+                                android:textSize="@dimen/ui_body_text" />
                         </LinearLayout>
                     </LinearLayout>
                 </ScrollView>

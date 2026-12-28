@@ -128,6 +128,10 @@ class CarLinkPrefs(context: Context) {
         get() = sp.getBoolean(KEY_CLUSTER_VIGNETTE, true)
         set(value) = sp.edit().putBoolean(KEY_CLUSTER_VIGNETTE, value).apply()
 
+    var parallelCarWith: Boolean
+        get() = sp.getBoolean("parallel_carwith", false)
+        set(value) = sp.edit().putBoolean("parallel_carwith", value).apply()
+
     /** 低版本手机兼容模式：开启后 BLE 广播 1.0 且不声明 2.0 融合双流位（默认关闭，走 ICCOA 2.0/3.0） */
     var protocolCompat10: Boolean
         get() = sp.getBoolean(KEY_PROTOCOL_COMPAT_10, false)
