@@ -56,6 +56,8 @@ class CarLinkManager(
         fun onLogAppended(line: String)
         fun onSessionReadyForProjection()
         fun onFusionAppsUpdated(apps: List<IccoaProto.PhoneAppInfo>) {}
+        fun onPhoneNotificationAdded(notification: IccoaProto.PhoneNotificationMsg) {}
+        fun onPhoneNotificationsDeleted(ids: List<Int>) {}
     }
 
     @Volatile
@@ -600,6 +602,12 @@ class CarLinkManager(
                 clusterSink.connectToPhoneRtsp(phoneIp, portOverride = activeSecondaryPort)
             }
         },
+        onNotificationAdded = { notification ->
+            mainHandler.post { if (sessionActive) listeners.forEach { it.onPhoneNotificationAdded(notification) } }
+        },
+        onNotificationsDeleted = { ids ->
+            mainHandler.post { if (sessionActive) listeners.forEach { it.onPhoneNotificationsDeleted(ids) } }
+        },
         onNavigationReceived = { navi ->
             naviInfoSeenInSession = true
             val merged = state.navi.mergeWith(navi)
@@ -974,6 +982,16 @@ class CarLinkManager(
             else -> false
         }
     }
+
+    fun clickPhoneNotification(id: Int, actionId: Int = 0): Boolean =
+        sessionActive && sessionServer.sendClickNotification(id, actionId)
+
+    fun dismissPhoneNotifications(ids: List<Int>): Boolean =
+        sessionActive && sessionServer.sendDeleteNotifications(ids)
+
+    fun rotateProjectedApp(appId: Int, packageName: String, rotation: Int, width: Int, height: Int): Boolean =
+        sessionActive && width > 0 && height > 0 &&
+            sessionServer.sendChangeAppRotation(appId, packageName, rotation, width, height)
 
     fun sendVehicleBattery(percent: Int) {
         if (sessionActive && percent in 0..100) sessionServer.sendSensorBattery(percent)
@@ -1760,16 +1778,40 @@ class CarLinkManager(
         sessionServer.sendPauseCast(ch)
     }
 
+    private val inertialSensorManager by lazy { context.getSystemService(android.hardware.SensorManager::class.java) }
+    private val inertialSensorListener = object : android.hardware.SensorEventListener {
+        override fun onAccuracyChanged(sensor: android.hardware.Sensor, accuracy: Int) = Unit
+
+        override fun onSensorChanged(event: android.hardware.SensorEvent) {
+            if (!sessionActive || !sessionServer.isSensorConnected() || event.values.size < 3) return
+            val (x, y, z) = event.values
+            when (event.sensor.type) {
+                android.hardware.Sensor.TYPE_GYROSCOPE ->
+                    sessionServer.sendSensorGyroScope(x.toDouble(), y.toDouble(), z.toDouble())
+                android.hardware.Sensor.TYPE_ACCELEROMETER ->
+                    sessionServer.sendSensorAcceleration(x.toDouble(), y.toDouble(), z.toDouble())
+            }
+        }
+    }
+
     private fun startSensorReporter() {
         stopSensorReporter()
         lastReportedNightMode = null
         lastReportedGear = -1
         lastReportedSpeedKmh = -1
         lastReportedGpsTimeMs = 0L
+        inertialSensorManager?.let { manager ->
+            for (type in listOf(android.hardware.Sensor.TYPE_GYROSCOPE, android.hardware.Sensor.TYPE_ACCELEROMETER)) {
+                manager.getDefaultSensor(type)?.let { sensor ->
+                    manager.registerListener(inertialSensorListener, sensor, 200_000, mainHandler)
+                }
+            }
+        }
         mainHandler.postDelayed(sensorReportTask, 800L)
     }
 
     private fun stopSensorReporter() {
+        inertialSensorManager?.unregisterListener(inertialSensorListener)
         mainHandler.removeCallbacks(sensorReportTask)
     }
 
