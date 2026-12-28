@@ -605,7 +605,7 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
     }
 
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
-        if (event.repeatCount == 0 && carLinkManager.handlePhoneKey(keyCode)) return true
+        if (event.repeatCount == 0 && app.carLinkManager.handlePhoneKey(keyCode)) return true
         return super.onKeyDown(keyCode, event)
     }
 
