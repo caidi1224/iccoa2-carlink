@@ -131,6 +131,8 @@ class Wifi24gTransport(
         )
         if (targetWireType == WIRE_TYPE_P2P) {
             if (connectType == 1 && transportReady) {
+                // A revalidation callback would restart BLE during the existing DHCP failover.
+                if (dhcpFailoverActive) return true
                 verifyP2pGroup(safeChannel)
             } else {
                 switchToP2pGroup(preferredChannel = safeChannel, dueToDhcpExhaustion = dhcpFailoverActive)
