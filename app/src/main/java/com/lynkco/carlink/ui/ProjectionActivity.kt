@@ -604,6 +604,11 @@ class ProjectionActivity : AppCompatActivity(), CarLinkManager.Listener {
         handleExternalLaunchIntent(intent)
     }
 
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (event.repeatCount == 0 && carLinkManager.handlePhoneKey(keyCode)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {

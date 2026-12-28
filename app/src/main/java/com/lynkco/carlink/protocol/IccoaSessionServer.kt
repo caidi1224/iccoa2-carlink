@@ -45,6 +45,8 @@ class IccoaSessionServer(
     private val dayOrNightModeProvider: () -> Int = { IccoaProto.DayOrNightMode.DAY },
     private val authWorkModeOverrideProvider: () -> Int = { 0 },
     private val onEcdhSharedSecretVerified: (phoneId: String, sharedSecret: ByteArray) -> Unit = { _, _ -> },
+    private val canRecordMicrophone: () -> Boolean = { false },
+    private val onCallInfoReceived: (IccoaProto.CallInfoMsg) -> Unit = {},
     audioManager: AudioManager? = null,
 ) {
     private val running = AtomicBoolean(false)
@@ -53,7 +55,20 @@ class IccoaSessionServer(
     private val sendExec = Executors.newSingleThreadExecutor()
     private val sensorSendExec = Executors.newSingleThreadExecutor()
 
-    private val audioPlayer = IccoaAudioPlayer(audioManager, vendorProvider, onLog)
+    private val audioPlayer = IccoaAudioPlayer(
+        audioManager = audioManager,
+        vendorProvider = vendorProvider,
+        onLog = onLog,
+        onAudioFocusChanged = { audioType, focusChange ->
+            val policyMode = when (focusChange) {
+                AudioManager.AUDIOFOCUS_LOSS,
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> IccoaProto.AudioPolicyMode.PAUSE_ON_FOCUS_LOSS
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> IccoaProto.AudioPolicyMode.DUCK
+                else -> IccoaProto.AudioPolicyMode.NORMAL
+            }
+            sendAudioPlayerControl(audioType, policyMode)
+        },
+    )
 
     private var certServer: ServerSocket? = null
     private var authServer: ServerSocket? = null
@@ -362,6 +377,100 @@ class IccoaSessionServer(
             payload = IccoaProto.encodeCustomKeyEvent(action, keyCode, channelId),
         )
         sendControlFrame(frame, "CustomKeyEvent($keyCode)")
+    }
+
+    fun sendAwakenVoiceAssistant(
+        pcmData: ByteArray = ByteArray(0),
+        sampleRate: Int = 16000,
+        channelMask: Int = 16,
+        encodingFormat: Int = 2,
+        source: String = "",
+    ): Boolean {
+        if (controlOut == null) return false
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.AWAKEN_VOICE_ASSISTANT,
+            messageType = MessageType.SEND,
+            payload = IccoaProto.encodeAwakenVoiceAssistant(
+                pcmData = pcmData,
+                sampleRate = sampleRate,
+                channelMask = channelMask,
+                encodingFormat = encodingFormat,
+                source = source,
+            ),
+        )
+        sendControlFrame(frame, "AwakenVoiceAssistant(sr=$sampleRate, pcm=${pcmData.size}B)")
+        return true
+    }
+
+    fun sendVrCmd(cmd: Int, source: String = ""): Boolean {
+        if (controlOut == null) return false
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.VR_CMD_TO_PHONE,
+            messageType = MessageType.SEND,
+            payload = IccoaProto.encodeVrCmdToPhone(cmd, source),
+        )
+        sendControlFrame(frame, "VRCmdToPhone(cmd=$cmd)")
+        return true
+    }
+
+    fun sendCarVrState(isVrActive: Boolean): Boolean {
+        if (controlOut == null) return false
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.NOTIFY_CAR_VR_STATE,
+            messageType = MessageType.SEND,
+            payload = IccoaProto.encodeNotifyCarVrState(isVrActive),
+        )
+        sendControlFrame(frame, "NotifyCarVrState(active=$isVrActive)")
+        return true
+    }
+
+    fun sendAudioPlayerControl(
+        audioType: Int,
+        policyMode: Int,
+        bufferingCount: Int = 0,
+        speedAdjustStep: Int = 0,
+    ): Boolean {
+        if (controlOut == null) return false
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.AUDIO_PLAYER_CONTROL,
+            messageType = MessageType.SEND,
+            payload = IccoaProto.encodeAudioPlayerControl(
+                audioType = audioType,
+                policyMode = policyMode,
+                bufferingCount = bufferingCount,
+                speedAdjustStep = speedAdjustStep,
+            ),
+        )
+        sendControlFrame(frame, "AudioPlayerControl(type=$audioType, policy=$policyMode)")
+        return true
+    }
+
+    fun sendPickUpCall(): Boolean {
+        if (controlOut == null) return false
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.PICK_UP_CALL,
+            messageType = MessageType.SEND,
+            payload = IccoaProto.encodePickUpCall(),
+        )
+        sendControlFrame(frame, "PickUpCall")
+        return true
+    }
+
+    fun sendHangUpCall(): Boolean {
+        if (controlOut == null) return false
+        val frame = IccoaFrame.createCarPb3(
+            category = CmdCategory.CONTROL,
+            methodIndex = IccoaProto.ControlMethod.NOTIFY_CALL_HUNG_UP,
+            messageType = MessageType.SEND,
+            payload = IccoaProto.encodeNotifyCallHungUp(),
+        )
+        sendControlFrame(frame, "NotifyCallHungUp")
+        return true
     }
 
     fun sendDisconnect() {
@@ -952,6 +1061,15 @@ class IccoaSessionServer(
                 if (secPort > 0) {
                     onSecondaryChannelReady(secPort)
                 }
+            }
+            IccoaProto.ControlMethod.NOTIFY_MICROPHONE_STATE -> {
+                val microphone = IccoaProto.decodeNotifyMicrophoneState(frame.payload)
+                if (!microphone.active || canRecordMicrophone()) {
+                    audioPlayer.setMicrophoneState(microphone)
+                }
+            }
+            IccoaProto.ControlMethod.CALL_INFO -> {
+                onCallInfoReceived(IccoaProto.decodeCallInfo(frame.payload))
             }
             IccoaProto.ControlMethod.NOTIFY_AUDIO_PLAYER_STATE -> {
                 var audioType = 0

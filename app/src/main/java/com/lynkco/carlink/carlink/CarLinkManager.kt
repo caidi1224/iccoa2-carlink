@@ -610,6 +610,11 @@ class CarLinkManager(
             updateState { copy(music = merged) }
             clusterController?.onMusicUpdated(merged)
         },
+        canRecordMicrophone = {
+            context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        },
+        onCallInfoReceived = { callState = it.callState },
         onPhoneStateReceived = { ps ->
             updateState { copy(phoneState = ps) }
         },
@@ -950,6 +955,22 @@ class CarLinkManager(
         } else {
             // Refresh Home badge (e.g. 2.4G / 5G / 5G P2P) once transport settles
             updateState { copy(deviceName = prefs.carName) }
+        }
+    }
+
+    @Volatile
+    private var callState = IccoaProto.CallState.UNKNOWN
+
+    fun handlePhoneKey(keyCode: Int): Boolean {
+        if (!sessionActive) return false
+        return when (keyCode) {
+            android.view.KeyEvent.KEYCODE_VOICE_ASSIST -> sessionServer.sendAwakenVoiceAssistant()
+            android.view.KeyEvent.KEYCODE_CALL -> {
+                if (callState != IccoaProto.CallState.INCOMING && callState != IccoaProto.CallState.RINGING) return false
+                sessionServer.sendPickUpCall()
+            }
+            android.view.KeyEvent.KEYCODE_ENDCALL -> sessionServer.sendHangUpCall()
+            else -> false
         }
     }
 
@@ -2089,6 +2110,7 @@ class CarLinkManager(
     }
 
     private fun onSessionEnded(reason: String) {
+        callState = IccoaProto.CallState.UNKNOWN
         if (!sessionActive && state.phase != LinkPhase.CONNECTED && state.phase != LinkPhase.CASTING) {
             appendLog("Session end ignored (already disconnected): $reason")
             return

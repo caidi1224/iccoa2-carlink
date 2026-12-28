@@ -1,15 +1,19 @@
 package com.lynkco.carlink.protocol
 
+import android.annotation.SuppressLint
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.media.MediaRecorder
 import android.os.SystemClock
 import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -32,6 +36,7 @@ class IccoaAudioPlayer(
     private val audioManager: AudioManager? = null,
     private val vendorProvider: () -> PhoneVendor = { PhoneVendor.GENERIC },
     private val onLog: (String) -> Unit,
+    private val onAudioFocusChanged: ((audioType: Int, focusChange: Int) -> Unit)? = null,
 ) {
 
     companion object {
@@ -42,6 +47,7 @@ class IccoaAudioPlayer(
         const val STREAM_VR = 4
         const val STREAM_RING = 5
         const val STREAM_TTS = 6
+        const val STREAM_MICROPHONE = 9
         const val STREAM_CAST_MUSIC = 16
         private const val TRANSIENT_FOCUS_IDLE_MS = 2500L
         private const val FOCUS_RETRY_COOLDOWN_MS = 1500L
@@ -171,19 +177,23 @@ class IccoaAudioPlayer(
                             hasFocus = true
                             focusLostPermanently = false
                             lastFocusLossMs = 0L
+                            onAudioFocusChanged?.invoke(audioType, change)
                         }
                         AudioManager.AUDIOFOCUS_LOSS -> {
                             hasFocus = false
                             focusLostPermanently = true
                             lastFocusLossMs = SystemClock.elapsedRealtime()
                             onLog("AUDIO[type=$audioType] AudioFocus lost permanently (change=$change)")
+                            onAudioFocusChanged?.invoke(audioType, change)
                         }
-                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                             hasFocus = false
                             val ts = SystemClock.elapsedRealtime()
                             lastFocusAttemptMs = ts
                             lastFocusLossMs = ts
                             onLog("AUDIO[type=$audioType] AudioFocus lost transiently (change=$change)")
+                            onAudioFocusChanged?.invoke(audioType, change)
                         }
                     }
                 }
@@ -479,6 +489,14 @@ class IccoaAudioPlayer(
     private val running = AtomicBoolean(false)
     private val streams = ConcurrentHashMap<Int, StreamPlayer>()
     private var socket: Socket? = null
+    @Volatile
+    private var mediaOut: DataOutputStream? = null
+    private val mediaWriteLock = Any()
+    @Volatile
+    private var activeSessionKeyProvider: (() -> ByteArray?)? = null
+    private val micRunning = AtomicBoolean(false)
+    private var micThread: Thread? = null
+    private val micLock = Any()
     private val rxFrames = AtomicLong(0)
     @Volatile
     var lastAudioRxMs: Long = 0L
@@ -514,6 +532,7 @@ class IccoaAudioPlayer(
     fun connect(phoneIp: String, sessionKeyProvider: () -> ByteArray?) {
         disconnect()
         running.set(true)
+        activeSessionKeyProvider = sessionKeyProvider
         rxFrames.set(0)
         Thread({
             for (attempt in 1..8) {
@@ -523,6 +542,7 @@ class IccoaAudioPlayer(
                     s.connect(InetSocketAddress(phoneIp, IccoaProto.Ports.MEDIA), 2500)
                     s.tcpNoDelay = true
                     socket = s
+                    mediaOut = DataOutputStream(s.getOutputStream())
                     onLog("MEDIA audio client connected -> $phoneIp:${IccoaProto.Ports.MEDIA} (try #$attempt)")
                     readLoop(s, sessionKeyProvider)
                     return@Thread
@@ -535,6 +555,138 @@ class IccoaAudioPlayer(
                 }
             }
         }, "IccoaAudioRx").start()
+    }
+
+    /**
+     * Starts or stops head-unit microphone PCM capture and streams frames to the phone over
+     * the full-duplex MEDIA channel (`STREAM_MICROPHONE = 9`), matching OEM UCarAdapter.sendMicRecordData.
+     */
+    fun setMicrophoneState(mic: IccoaProto.MicrophoneStateMsg) {
+        if (mic.active) {
+            startMicrophone(mic.sampleRate, mic.channelMask, mic.encodingFormat)
+        } else {
+            stopMicrophone()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startMicrophone(sampleRate: Int = 16000, channelMask: Int = 16, encodingFormat: Int = 2) {
+        stopMicrophone()
+        if (!running.get()) {
+            onLog("MIC uplink skipped: MEDIA channel not connected")
+            return
+        }
+        val sr = if (sampleRate in 8000..48000) sampleRate else 16000
+        val chConfig = if (channelMask == AudioFormat.CHANNEL_IN_STEREO || channelMask == 2) {
+            AudioFormat.CHANNEL_IN_STEREO
+        } else {
+            AudioFormat.CHANNEL_IN_MONO
+        }
+        val enc = if (encodingFormat == AudioFormat.ENCODING_PCM_8BIT) {
+            AudioFormat.ENCODING_PCM_8BIT
+        } else {
+            AudioFormat.ENCODING_PCM_16BIT
+        }
+        val minBuf = AudioRecord.getMinBufferSize(sr, chConfig, enc)
+        if (minBuf <= 0) {
+            onLog("MIC uplink unsupported AudioRecord params (sr=$sr ch=$chConfig enc=$enc)")
+            return
+        }
+        val bytesPerSample = if (enc == AudioFormat.ENCODING_PCM_8BIT) 1 else 2
+        val channels = if (chConfig == AudioFormat.CHANNEL_IN_STEREO) 2 else 1
+        // 20ms PCM chunk matching OEM UCar mic packet cadence
+        val chunkBytes = ((sr / 50) * channels * bytesPerSample).coerceAtLeast(640)
+        val recordBufBytes = maxOf(minBuf * 2, chunkBytes * 4)
+        synchronized(micLock) {
+            micRunning.set(true)
+            micThread = Thread({
+                var recorder: AudioRecord? = null
+                try {
+                    val rec = AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                        sr,
+                        chConfig,
+                        enc,
+                        recordBufBytes,
+                    )
+                    if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                        rec.release()
+                        onLog("MIC uplink AudioRecord init failed (sr=$sr ch=$channels)")
+                        return@Thread
+                    }
+                    recorder = rec
+                    rec.startRecording()
+                    onLog("MIC uplink started (sr=$sr ch=$channels chunk=${chunkBytes}B)")
+                    val buf = ByteArray(chunkBytes)
+                    var sentFrames = 0L
+                    while (micRunning.get() && running.get()) {
+                        val read = rec.read(buf, 0, buf.size)
+                        if (read <= 0) {
+                            if (read < 0) break
+                            continue
+                        }
+                        val pcm = if (read == buf.size) buf.copyOf() else buf.copyOfRange(0, read)
+                        if (!sendMicPcmFrame(pcm)) break
+                        sentFrames++
+                        if (sentFrames == 1L || sentFrames % 250L == 0L) {
+                            onLog("MIC uplink TX #$sentFrames (${pcm.size}B)")
+                        }
+                    }
+                } catch (se: SecurityException) {
+                    onLog("MIC uplink permission denied (RECORD_AUDIO): ${se.message}")
+                } catch (t: Throwable) {
+                    if (micRunning.get()) onLog("MIC uplink error: ${t.message}")
+                } finally {
+                    micRunning.set(false)
+                    try { recorder?.stop() } catch (_: Throwable) {}
+                    try { recorder?.release() } catch (_: Throwable) {}
+                    onLog("MIC uplink stopped")
+                }
+            }, "IccoaMicTx").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    fun stopMicrophone() {
+        synchronized(micLock) {
+            micRunning.set(false)
+            micThread?.interrupt()
+            micThread = null
+        }
+    }
+
+    fun sendMicPcmFrame(pcmBytes: ByteArray): Boolean {
+        val out = mediaOut ?: return false
+        if (pcmBytes.isEmpty()) return true
+        val key = activeSessionKeyProvider?.invoke()
+        val payload = if (key != null) {
+            IccoaCrypto.encryptUCarPayload(key, pcmBytes)
+        } else {
+            pcmBytes
+        }
+        val frame = IccoaFrame(
+            seqId = IccoaFrame.nextSeqId(),
+            timestampSec = (System.currentTimeMillis() / 1000L).toInt(),
+            source = SourceDevice.CAR,
+            format = DataFormat.RAW,
+            messageType = MessageType.SEND,
+            category = CmdCategory.AUDIO,
+            methodIndex = STREAM_MICROPHONE,
+            payload = payload,
+        )
+        val encoded = frame.encode()
+        return try {
+            synchronized(mediaWriteLock) {
+                out.write(encoded)
+                out.flush()
+            }
+            true
+        } catch (t: Throwable) {
+            if (running.get()) onLog("MIC uplink TX failed: ${t.message}")
+            false
+        }
     }
 
     private fun readLoop(s: Socket, sessionKeyProvider: () -> ByteArray?) {
@@ -595,7 +747,10 @@ class IccoaAudioPlayer(
     }
 
     fun disconnect() {
+        stopMicrophone()
         running.set(false)
+        mediaOut = null
+        activeSessionKeyProvider = null
         try { socket?.close() } catch (_: Throwable) {}
         socket = null
         streams.values.forEach { it.release() }

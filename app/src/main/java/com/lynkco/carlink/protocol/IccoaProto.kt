@@ -11,6 +11,14 @@ object IccoaProto {
 
     // ControlIndex field numbers (from ucar.proto)
     object ControlMethod {
+        const val NOTIFY_CAR_VR_STATE = 40
+        const val PICK_UP_CALL = 35
+        const val CALL_INFO = 34
+        const val AUDIO_PLAYER_CONTROL = 17
+        const val AWAKEN_VOICE_ASSISTANT = 16
+        const val NOTIFY_CALL_HUNG_UP = 14
+        const val VR_CMD_TO_PHONE = 13
+        const val NOTIFY_MICROPHONE_STATE = 6
         const val HEARTBEAT = 1
         const val GET_PORT_REQUEST = 2
         const val GET_PORT_RESPONSE = 3
@@ -152,6 +160,62 @@ object IccoaProto {
             NORMAL_CAST or APP_FULLSCREEN_CAST or APP_WINDOW_CAST or
                 FUSION_DESKTOP_2_0_A or FUSION_DESKTOP_2_0_B or MULTI_SCREEN_FUSION_2_0
     }
+
+    // VRCmdToPhone.VRCmd enum (verified from OEM UCarProto)
+    object VrCmd {
+        const val UNDEFINED = 0
+        const val MUSIC_PRE = 1
+        const val MUSIC_NEXT = 2
+        const val MUSIC_PAUSE = 3
+        const val MUSIC_PLAY = 4
+        const val CALL = 5
+        const val ENDCALL = 6
+        const val TEL = 7
+        const val MAP = 8
+        const val MUSIC = 9
+        const val VR_START = 10
+        const val VR_STOP = 11
+        const val NAVI_QUIT = 12
+        const val NAVI_HOME = 13
+        const val NAVI_COMPANY = 14
+    }
+
+    // CallInfo.CALL_STATE enum (verified from OEM UCarProto)
+    object CallState {
+        const val UNKNOWN = 0
+        const val IDLE = 1
+        const val RINGING = 2
+        const val OFFHOOK = 3
+        const val INCOMING = 4
+        const val DIALING = 5
+        const val ALERTING = 6
+        const val ACTIVE = 7
+        const val HOLDING = 8
+    }
+
+    // AudioPlayerControl.policyMode (0 = normal/allow, 1 = pause/duck on focus loss)
+    object AudioPolicyMode {
+        const val NORMAL = 0
+        const val PAUSE_ON_FOCUS_LOSS = 1
+        const val DUCK = 2
+    }
+
+    data class CallInfoMsg(
+        val callState: Int = CallState.UNKNOWN,
+        val number: String = "",
+        val name: String = "",
+        val isIpCall: Boolean = false,
+        val showFloatingWindow: Boolean = false,
+        val connectedTimeSec: Int = 0,
+        val inCallAppId: Int = 0,
+    )
+
+    data class MicrophoneStateMsg(
+        val active: Boolean,
+        val sampleRate: Int = 16000,
+        val channelMask: Int = 16, // AudioFormat.CHANNEL_IN_MONO
+        val encodingFormat: Int = 2, // AudioFormat.ENCODING_PCM_16BIT
+    )
 
     data class CarConfigSpec(
         val carBrMac: ByteArray,
@@ -645,4 +709,102 @@ object IccoaProto {
         ProtoWire.Writer().apply {
             writeInt32Force(1, if (isNight) DayOrNightMode.NIGHT else DayOrNightMode.DAY)
         }.toByteArray()
+    fun decodeNotifyMicrophoneState(bytes: ByteArray): MicrophoneStateMsg {
+        var active = false
+        var sampleRate = 16000
+        var channelMask = 16
+        var encodingFormat = 2
+        for (f in ProtoWire.readFields(bytes)) {
+            when (f.number) {
+                1 -> active = f.varint != 0L
+                2 -> sampleRate = f.varint.toInt()
+                3 -> channelMask = f.varint.toInt()
+                4 -> encodingFormat = f.varint.toInt()
+            }
+        }
+        return MicrophoneStateMsg(
+            active = active,
+            sampleRate = if (sampleRate in 8000..48000) sampleRate else 16000,
+            channelMask = if (channelMask > 0) channelMask else 16,
+            encodingFormat = if (encodingFormat > 0) encodingFormat else 2,
+        )
+    }
+
+    fun encodeAwakenVoiceAssistant(
+        pcmData: ByteArray = ByteArray(0),
+        sampleRate: Int = 16000,
+        channelMask: Int = 16,
+        encodingFormat: Int = 2,
+        timestampMs: Long = System.currentTimeMillis(),
+        source: String = "",
+    ): ByteArray = ProtoWire.Writer().apply {
+        if (pcmData.isNotEmpty()) writeBytes(1, pcmData)
+        writeInt32(2, sampleRate)
+        writeInt32(3, channelMask)
+        writeInt32(4, encodingFormat)
+        writeVarintField(5, timestampMs)
+        if (source.isNotEmpty()) writeString(6, source)
+    }.toByteArray()
+
+    fun encodeVrCmdToPhone(cmd: Int, source: String = ""): ByteArray = ProtoWire.Writer().apply {
+        writeInt32Force(1, cmd)
+        if (source.isNotEmpty()) writeString(2, source)
+    }.toByteArray()
+
+    fun encodeNotifyCarVrState(isVrActive: Boolean): ByteArray = ProtoWire.Writer().apply {
+        writeBoolForce(1, isVrActive)
+    }.toByteArray()
+
+    fun encodeAudioPlayerControl(
+        audioType: Int,
+        policyMode: Int = AudioPolicyMode.NORMAL,
+        bufferingCount: Int = 0,
+        speedAdjustStep: Int = 0,
+    ): ByteArray = ProtoWire.Writer().apply {
+        writeInt32Force(1, audioType)
+        if (bufferingCount != 0) writeInt32(2, bufferingCount)
+        if (speedAdjustStep != 0) writeInt32(3, speedAdjustStep)
+        writeInt32Force(4, policyMode)
+    }.toByteArray()
+
+    fun decodeCallInfo(bytes: ByteArray): CallInfoMsg {
+        var callState = CallState.UNKNOWN
+        var number = ""
+        var name = ""
+        var isIpCall = false
+        var showFloatingWindow = false
+        var connectedTime = 0
+        var inCallAppId = 0
+        for (f in ProtoWire.readFields(bytes)) {
+            when (f.number) {
+                1 -> callState = f.varint.toInt()
+                2 -> number = f.bytes.toString(Charsets.UTF_8)
+                3 -> name = f.bytes.toString(Charsets.UTF_8)
+                4 -> isIpCall = f.varint != 0L
+                5 -> showFloatingWindow = f.varint != 0L
+                6 -> connectedTime = f.varint.toInt()
+                7 -> inCallAppId = f.varint.toInt()
+            }
+        }
+        return CallInfoMsg(
+            callState = callState,
+            number = number,
+            name = name,
+            isIpCall = isIpCall,
+            showFloatingWindow = showFloatingWindow,
+            connectedTimeSec = connectedTime,
+            inCallAppId = inCallAppId,
+        )
+    }
+
+    fun encodePickUpCall(timestampMs: Long = System.currentTimeMillis()): ByteArray =
+        ProtoWire.Writer().apply {
+            writeVarintField(1, timestampMs)
+        }.toByteArray()
+
+    fun encodeNotifyCallHungUp(timestampMs: Long = System.currentTimeMillis()): ByteArray =
+        ProtoWire.Writer().apply {
+            writeVarintField(1, timestampMs)
+        }.toByteArray()
+
 }
